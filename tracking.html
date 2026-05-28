@@ -9,6 +9,26 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
   <link rel='stylesheet' href='css/epic-loot.css?v=1.9' />
+  <style>
+    #res-status-badge.status-pending,
+    #res-status-badge.status-pending_payment {
+      background: #FEF3C7 !important;
+      color: #B45309 !important;
+    }
+    #res-status-badge.status-confirmed,
+    #res-status-badge.status-processing {
+      background: var(--primary-blue-light) !important;
+      color: var(--primary-blue) !important;
+    }
+    #res-status-badge.status-shipped {
+      background: #DCFCE7 !important;
+      color: #15803D !important;
+    }
+    #res-status-badge.status-cancelled {
+      background: #FEE2E2 !important;
+      color: #B91C1C !important;
+    }
+  </style>
 </head>
 <body class="product-page">  <header class="header-premium">
     <div class="container header-container">
@@ -337,7 +357,19 @@
             });
           }
         } else {
-          procBox.innerHTML = `Estamos preparando tu loot épico. Pronto verás los detalles de envío.`;
+          if (order.cjOrderId) {
+            procBox.innerHTML = `
+              <div style="background: var(--primary-blue-light); border: 2px dashed var(--primary-blue); padding: 20px; border-radius: 16px; color: var(--text-main); text-align: left;">
+                <p style="font-weight: 800; font-size: 1rem; color: var(--primary-blue); margin-bottom: 6px;">🛰️ PEDIDO PROCESADO EN CHINA</p>
+                <p style="font-size: 0.85rem; line-height: 1.5; color: var(--text-body); font-weight: 500;">
+                  Tu orden ya ha sido registrada exitosamente en las bodegas de despacho de <strong>CJ Dropshipping</strong> (ID: <span style="font-family: monospace; font-weight: 700;">${order.cjOrderId}</span>).<br>
+                  Los operarios están preparando tu peluche coleccionable premium. En un lapso de 12 a 36 horas se inyectará tu guía de envío internacional para que puedas realizar el rastreo en vivo. ¡Muchas gracias por tu compra! 🧸✈️
+                </p>
+              </div>
+            `;
+          } else {
+            procBox.innerHTML = `Estamos preparando tu loot épico. Pronto verás los detalles de envío.`;
+          }
         }
       }
     }

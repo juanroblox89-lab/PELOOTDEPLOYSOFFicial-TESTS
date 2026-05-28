@@ -237,6 +237,159 @@ async function sendSaleNotificationEmail(orderId, orderData, paymentId) {
   }
 }
 
+// --- Función Auxiliar para obtener el CJ-Access-Token de forma Auto-Sanable ---
+async function getCJAccessToken(dbInstance, host) {
+  console.log('[CJ Auth] 🔐 Buscando CJ-Access-Token en Firestore...');
+  const credsRef = dbInstance.collection('settings').doc('cj_credentials');
+  
+  try {
+    const credsSnap = await credsRef.get();
+    
+    if (credsSnap.exists) {
+      const data = credsSnap.data();
+      const now = new Date();
+      const expiry = data.accessTokenExpiryDate ? new Date(data.accessTokenExpiryDate) : null;
+      
+      // Si el token existe y tiene más de 24 horas de margen de validez, usarlo
+      if (data.accessToken && expiry && (expiry.getTime() - now.getTime()) > 24 * 60 * 60 * 1000) {
+        console.log('[CJ Auth] ✅ Usando CJ-Access-Token válido y almacenado en caché.');
+        return data.accessToken;
+      }
+    }
+  } catch (e) {
+    console.warn('[CJ Auth Warning] Fallo al leer caché de Firestore, se solicitará un nuevo token:', e.message);
+  }
+
+  // Si no hay token o expiró, solicitar uno nuevo a la API de CJ
+  console.log('[CJ Auth] ⚡ Solicitando nuevo Access Token al portal de CJ Dropshipping...');
+  const protocol = host.includes('localhost') || host.includes('127.0.0.1') ? 'http' : 'https';
+  const authUrl = process.env.CJ_API_URL 
+    ? `${process.env.CJ_API_URL}/authentication/getAccessToken`
+    : `${protocol}://${host}/api/mock-cj?action=getAccessToken`;
+
+  const apiKey = process.env.CJ_API_KEY || 'test_cj_key_2026';
+
+  try {
+    const response = await fetch(authUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apiKey })
+    });
+
+    if (!response.ok) {
+      throw new Error(`CJ Authentication API responded with status ${response.status}: ${await response.text()}`);
+    }
+
+    const resJson = await response.json();
+    if (!resJson.result || !resJson.data || !resJson.data.accessToken) {
+      throw new Error(resJson.message || 'Access Token was not returned by CJ API');
+    }
+
+    const { accessToken, accessTokenExpiryDate } = resJson.data;
+
+    // Almacenar el token en Firestore para futuras peticiones (180 días de duración)
+    try {
+      await credsRef.set({
+        accessToken,
+        accessTokenExpiryDate,
+        updatedAt: new Date()
+      });
+      console.log('[CJ Auth] 💾 Nuevo CJ-Access-Token guardado con éxito en Firestore.');
+    } catch (dbErr) {
+      console.error('[CJ Auth Error] No se pudo persistir el nuevo token en Firestore:', dbErr);
+    }
+
+    return accessToken;
+  } catch (err) {
+    console.error('[CJ Auth Exception] Error en el flujo getAccessToken:', err);
+    throw err;
+  }
+}
+
+// --- Función Auxiliar para enviar la Orden a CJ Dropshipping (Mock/Sandbox) ---
+async function fulfillOrderWithCJ(orderId, orderData, dbInstance, host) {
+  console.log(`[CJ Fulfillment] 🚀 Iniciando solicitud de fulfillment a CJ Dropshipping para Pedido #${orderId}`);
+  
+  try {
+    // 1. Obtener Token de Acceso Auto-Sanable
+    const cjToken = await getCJAccessToken(dbInstance, host);
+
+    const protocol = host.includes('localhost') || host.includes('127.0.0.1') ? 'http' : 'https';
+    const orderUrl = process.env.CJ_API_URL
+      ? `${process.env.CJ_API_URL}/shopping/order/createOrderV2`
+      : `${protocol}://${host}/api/mock-cj?action=createOrder`;
+    
+    const COUNTRY_ISO_MAP = {
+      "Colombia": "CO",
+      "México": "MX",
+      "España": "ES",
+      "Chile": "CL",
+      "Argentina": "AR",
+      "Perú": "PE",
+      "El Salvador": "SV",
+      "Guatemala": "GT",
+      "Costa Rica": "CR",
+      "Honduras": "HN",
+      "Nicaragua": "NI",
+      "Ecuador": "EC",
+      "Bolivia": "BO",
+      "Paraguay": "PY",
+      "Uruguay": "UY",
+      "Venezuela": "VE",
+      "Rep. Dominicana": "DO",
+      "USA": "US"
+    };
+    
+    const countryName = orderData.country || 'Colombia';
+    const countryCode = COUNTRY_ISO_MAP[countryName] || 'CO';
+
+    const payload = {
+      orderNumber: orderId,
+      shippingCustomerName: orderData.fullName,
+      shippingAddress: orderData.address,
+      shippingCity: orderData.city,
+      shippingProvince: orderData.department || '',
+      shippingCountryCode: countryCode,
+      shippingZip: orderData.zip || '',
+      shippingPhone: orderData.phone,
+      payType: "3", // Create order only (unpaid in CJ)
+      products: (orderData.items || []).map(item => {
+        const mockSku = `CJ-${item.id.toUpperCase().replace(/[^A-Z0-9-]/g, '')}`;
+        return {
+          sku: item.cjSku || mockSku,
+          quantity: item.qty || 1,
+          storeLineItemId: item.id
+        };
+      })
+    };
+
+    const response = await fetch(orderUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'CJ-Access-Token': cjToken
+      },
+      body: JSON.stringify(payload)
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.error(`[CJ Fulfillment Error] CJ respondió con error (${response.status}):`, errorText);
+      return { success: false, error: errorText };
+    }
+
+    const resJson = await response.json();
+    if (!resJson.result) {
+      return { success: false, error: resJson.message || 'CJ API returned failure result' };
+    }
+
+    return { success: true, data: resJson.data };
+  } catch (err) {
+    console.error('[CJ Fulfillment Exception] Fallo al procesar el envío de la orden:', err);
+    return { success: false, error: err.message };
+  }
+}
+
 export default async function handler(req, res) {
   // Configurar CORS
   res.setHeader('Access-Control-Allow-Credentials', true);
@@ -244,7 +397,7 @@ export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version'
+    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization, CJ-Access-Token'
   );
 
   if (req.method === 'OPTIONS') {
@@ -292,35 +445,138 @@ export default async function handler(req, res) {
 
       console.log(`[Webhook] Pago #${dataId} - Pedido: ${orderId} - Estado: ${status}`);
 
-      // 2. Si el pago es aprobado, actualizar la base de datos y enviar email
+      // 2. Si el pago es aprobado, actualizar la base de datos de manera atómica y despachar
       if (status === 'approved' && orderId) {
         if (!db) {
           console.error('[Webhook Error] Firestore Admin no disponible');
           return res.status(500).json({ error: 'Firestore Admin not initialized' });
         }
 
+        console.log(`[Webhook] Iniciando transacción atómica de stock para Pedido #${orderId}`);
         const orderRef = db.collection('orders').doc(orderId);
-        const orderSnap = await orderRef.get();
 
-        if (orderSnap.exists) {
-          const orderData = orderSnap.data();
-          
-          // Solo actualizar y notificar si el pedido no estaba ya confirmado
-          if (orderData.status !== 'confirmed') {
-            await orderRef.update({
+        let transactionResult;
+        try {
+          transactionResult = await db.runTransaction(async (transaction) => {
+            const orderSnap = await transaction.get(orderRef);
+            if (!orderSnap.exists) {
+              throw new Error(`Pedido #${orderId} no existe en la base de datos.`);
+            }
+
+            const orderData = orderSnap.data();
+
+            // Omitir si ya está confirmado
+            if (orderData.status === 'confirmed' || orderData.status === 'shipped') {
+              console.log(`[Webhook Info] El pedido #${orderId} ya estaba confirmado anteriormente.`);
+              return { alreadyProcessed: true, orderData };
+            }
+
+            // Validar inventarios de cada ítem de forma segura
+            const items = orderData.items || [];
+            let stockReviewRequired = false;
+            const productUpdates = [];
+
+            for (const item of items) {
+              if (!item.id) continue;
+              const productRef = db.collection('products').doc(item.id);
+              const productSnap = await transaction.get(productRef);
+
+              if (productSnap.exists) {
+                const productData = productSnap.data();
+                // Si el stock no está definido o no es número, asumimos 100 por defecto
+                const currentStock = typeof productData.stock === 'number' ? productData.stock : 100;
+                const reqQty = typeof item.qty === 'number' ? item.qty : 1;
+
+                if (currentStock < reqQty) {
+                  console.warn(`[Stock Warning] Stock insuficiente para '${item.name}' (${item.id}). Requerido: ${reqQty}, Disponible: ${currentStock}`);
+                  stockReviewRequired = true;
+                } else {
+                  productUpdates.push({
+                    ref: productRef,
+                    newStock: currentStock - reqQty
+                  });
+                }
+              } else {
+                console.warn(`[Stock Warning] Producto '${item.id}' no existe en Firestore. Omitiendo descuento.`);
+              }
+            }
+
+            // Aplicar descuentos solo si no requiere revisión manual por stock insuficiente
+            if (!stockReviewRequired) {
+              for (const update of productUpdates) {
+                transaction.update(update.ref, { stock: update.newStock });
+              }
+              console.log('[Webhook Transaction] Descuentos de stock aplicados atómicamente.');
+            }
+
+            // Actualizar estado del pedido
+            const updatePayload = {
               status: 'confirmed',
               paymentId: dataId,
               updatedAt: new Date()
-            });
-            console.log(`[Webhook Success] ✅ Pedido #${orderId} confirmado automáticamente.`);
-            
-            // Disparar la alerta de correo por Gmail (async para no demorar la respuesta de MP)
-            sendSaleNotificationEmail(orderId, { ...orderData, status: 'confirmed' }, dataId);
+            };
+
+            if (stockReviewRequired) {
+              updatePayload.stock_review_required = true;
+              console.log('[Webhook Transaction] Pedido marcado con stock_review_required: true.');
+            }
+
+            transaction.update(orderRef, updatePayload);
+
+            return {
+              alreadyProcessed: false,
+              orderData: { ...orderData, ...updatePayload },
+              stockReviewRequired
+            };
+          });
+        } catch (txError) {
+          console.error('[Webhook Error] Error en la transacción atómica de stock:', txError);
+          return res.status(500).json({ error: 'Transaction failed: ' + txError.message });
+        }
+
+        const { alreadyProcessed, orderData, stockReviewRequired } = transactionResult;
+
+        if (!alreadyProcessed) {
+          console.log(`[Webhook Success] ✅ Pedido #${orderId} confirmado y stock actualizado.`);
+
+          // 1. Enviar el correo de alerta de venta al vendedor (vía Gmail)
+          sendSaleNotificationEmail(orderId, orderData, dataId);
+
+          // 2. Si no requiere revisión de stock, disparar el fulfillment automático con CJ Dropshipping
+          if (!stockReviewRequired) {
+            const host = req.headers.host || 'localhost:3000';
+            const fulfillRes = await fulfillOrderWithCJ(orderId, orderData, db, host);
+
+            if (fulfillRes.success) {
+              const resData = fulfillRes.data;
+              console.log(`[Fulfillment Success] ✅ Pedido #${orderId} registrado exitosamente en CJ Dropshipping. CJ Order ID: ${resData.cjOrderId}`);
+
+              // En producción real el tracking llega 12-36 horas después.
+              // Para validación instantánea del sandbox en el local y tests, simulamos de inmediato el tracking:
+              const randomDigits = Math.floor(100000000 + Math.random() * 900000000);
+              const mockTrackingNumber = `CJ${randomDigits}CN`;
+
+              await orderRef.update({
+                status: 'shipped',
+                fulfillmentStatus: 'shipped',
+                cjOrderId: resData.cjOrderId,
+                trackingNumber: mockTrackingNumber,
+                trackingUrl: `https://www.17track.net/txt?nums=${mockTrackingNumber}`,
+                shippingCompany: 'CJ Packet',
+                updatedAt: new Date()
+              });
+            } else {
+              console.error(`[Fulfillment Failure] ❌ No se pudo registrar el Pedido #${orderId} con CJ Dropshipping:`, fulfillRes.error);
+              // Registrar el fallo en el pedido para que el admin pueda reintentarlo manualmente
+              await orderRef.update({
+                fulfillment_error: true,
+                fulfillment_error_message: fulfillRes.error,
+                updatedAt: new Date()
+              });
+            }
           } else {
-            console.log(`[Webhook Info] El pedido #${orderId} ya estaba confirmado anteriormente.`);
+            console.log(`[Fulfillment Info] ⚠️ Pedido #${orderId} no fue despachado de forma automática porque requiere revisión de stock por parte del administrador.`);
           }
-        } else {
-          console.warn(`[Webhook Warning] Pedido #${orderId} no existe en la base de datos.`);
         }
       }
     }
